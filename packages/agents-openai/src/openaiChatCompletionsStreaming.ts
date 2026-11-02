@@ -8,6 +8,10 @@ import {
   ChatCompletionChunk,
 } from 'openai/resources/chat';
 import { FAKE_ID } from './openaiItemIds';
+import {
+  createReasoningContentText,
+  getReasoningContent,
+} from './openaiChatCompletionsReasoning';
 import { OPENAI_CHAT_COMPLETIONS_RAW_MODEL_EVENT_SOURCE } from './rawModelEvents';
 import logger from './logger';
 import {
@@ -29,6 +33,7 @@ type StreamingState = {
   function_calls: Record<number, protocol.FunctionCallItem>;
   ignored_tool_call_indexes: Set<number>;
   reasoning: string;
+  reasoningContent: string;
   finishReason: ChatCompletion['choices'][number]['finish_reason'] | null;
   hasWarnedUnsupportedChoice: boolean;
 };
@@ -160,6 +165,11 @@ export async function* convertChatCompletionsStreamToResponses(
   stream: Stream<ChatCompletionChunk>,
   options: {
     strictFeatureValidation?: boolean;
+    /**
+     * Set when the model replays `reasoning_content`: the app-assigned
+     * destination recorded on the reasoning item read from it.
+     */
+    reasoningContentDestination?: string;
     preserveRawUsage?: boolean;
     requireFinishReason?: boolean;
     signal?: AbortSignal;
@@ -177,6 +187,7 @@ export async function* convertChatCompletionsStreamToResponses(
     function_calls: {},
     ignored_tool_call_indexes: new Set(),
     reasoning: '',
+    reasoningContent: '',
     finishReason: null,
     hasWarnedUnsupportedChoice: false,
   };
@@ -311,7 +322,13 @@ export async function* convertChatCompletionsStreamToResponses(
       }
     }
 
-    if (
+    const reasoningContentDelta =
+      options.reasoningContentDestination !== undefined
+        ? getReasoningContent(delta)
+        : undefined;
+    if (reasoningContentDelta !== undefined) {
+      state.reasoningContent += reasoningContentDelta;
+    } else if (
       'reasoning' in delta &&
       delta.reasoning &&
       typeof delta.reasoning === 'string'
@@ -423,7 +440,21 @@ export async function* convertChatCompletionsStreamToResponses(
     };
   }
 
-  if (state.reasoning) {
+  if (
+    state.reasoningContent &&
+    options.reasoningContentDestination !== undefined
+  ) {
+    outputs.push({
+      type: 'reasoning',
+      content: [],
+      rawContent: [
+        createReasoningContentText(
+          state.reasoningContent,
+          options.reasoningContentDestination,
+        ),
+      ],
+    });
+  } else if (state.reasoning) {
     outputs.push({
       type: 'reasoning',
       content: [],
@@ -491,7 +522,8 @@ export async function* convertChatCompletionsStreamToResponses(
       hasText: Boolean(state.text_content?.text),
       hasRefusal: Boolean(state.refusal_content?.refusal),
       hasAudio: state.audio !== null,
-      hasReasoning: state.reasoning.length > 0,
+      hasReasoning:
+        state.reasoning.length > 0 || state.reasoningContent.length > 0,
       hasFunctionCall: Object.keys(state.function_calls).length > 0,
     })
   ) {

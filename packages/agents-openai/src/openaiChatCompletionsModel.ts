@@ -52,6 +52,11 @@ import {
 } from '@openai/agents-core/utils/internal';
 import { FAKE_ID } from './openaiItemIds';
 import {
+  createReasoningContentText,
+  getReasoningContent,
+  omitReasoningContent,
+} from './openaiChatCompletionsReasoning';
+import {
   createChatCompletionTruncationError,
   isTruncatedEmptyChatCompletion,
   isChatCompletionTruncationError,
@@ -119,12 +124,27 @@ export type OpenAIChatCompletionsModelOptions = {
    * behavior.
    */
   strictFeatureValidation?: boolean;
+  /**
+   * Opt in to reading reasoning that the provider returns as
+   * `reasoning_content` (for example DeepSeek, Qwen, Kimi and GLM thinking
+   * modes) and sending it back as `reasoning_content` on the assistant message
+   * in later requests.
+   *
+   * `destination` is a label the app assigns to the provider and account it
+   * trusts with this reasoning, such as `'deepseek-prod'`. The label is stored
+   * on the reasoning item instead of any connection detail. Reasoning is only
+   * replayed to a model configured with the same label; a model with another
+   * label, or without this option, receives none. Give two models the same
+   * label only when they reach the same trusted destination. Off by default.
+   */
+  replayReasoningContent?: { destination: string };
 };
 
 export class OpenAIChatCompletionsModel implements Model {
   #client: OpenAI;
   #model: string;
   #strictFeatureValidation: boolean;
+  #reasoningContentDestination: string | undefined;
   #hasWarnedUnsupportedPrompt = false;
   #hasWarnedUnsupportedConversationState = false;
   #hasWarnedUnsupportedReasoningSettings = false;
@@ -137,6 +157,16 @@ export class OpenAIChatCompletionsModel implements Model {
     this.#client = client as OpenAI;
     this.#model = model;
     this.#strictFeatureValidation = options.strictFeatureValidation ?? false;
+    const destination = options.replayReasoningContent?.destination;
+    if (
+      options.replayReasoningContent !== undefined &&
+      (typeof destination !== 'string' || destination === '')
+    ) {
+      throw new UserError(
+        'replayReasoningContent.destination must be a non-empty string.',
+      );
+    }
+    this.#reasoningContentDestination = destination;
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {
@@ -238,7 +268,10 @@ export class OpenAIChatCompletionsModel implements Model {
                 typeof normalizedMessage.refusal === 'string' &&
                 normalizedMessage.refusal.length > 0,
               hasAudio: normalizedMessage.audio != null,
-              hasReasoning: hasReasoningContent(normalizedMessage),
+              hasReasoning:
+                hasReasoningContent(normalizedMessage) ||
+                (this.#reasoningContentDestination !== undefined &&
+                  getReasoningContent(normalizedMessage) !== undefined),
               hasFunctionCall: Boolean(
                 normalizedMessage.tool_calls?.some(
                   (toolCall) => toolCall.type === 'function',
@@ -268,9 +301,34 @@ export class OpenAIChatCompletionsModel implements Model {
 
     const output: protocol.OutputModelItem[] = [];
     if (response.choices && response.choices[0]) {
-      const message = response.choices[0].message;
+      const reasoningContentDestination = this.#reasoningContentDestination;
+      const reasoningContent =
+        reasoningContentDestination !== undefined
+          ? getReasoningContent(response.choices[0].message)
+          : undefined;
+      // The reasoning item below carries `reasoning_content` with its
+      // destination, so keep it out of the message's provider data, which is
+      // replayed to every model.
+      const message =
+        reasoningContent !== undefined
+          ? omitReasoningContent(response.choices[0].message)
+          : response.choices[0].message;
 
-      if (hasReasoningContent(message)) {
+      if (
+        reasoningContentDestination !== undefined &&
+        reasoningContent !== undefined
+      ) {
+        output.push({
+          type: 'reasoning',
+          content: [],
+          rawContent: [
+            createReasoningContentText(
+              reasoningContent,
+              reasoningContentDestination,
+            ),
+          ],
+        });
+      } else if (hasReasoningContent(message)) {
         output.push({
           type: 'reasoning',
           content: [],
@@ -440,6 +498,9 @@ export class OpenAIChatCompletionsModel implements Model {
           ),
           signal: request.signal,
           strictFeatureValidation: this.#strictFeatureValidation,
+          ...(this.#reasoningContentDestination !== undefined
+            ? { reasoningContentDestination: this.#reasoningContentDestination }
+            : {}),
           ...(request.modelSettings.preserveRawUsage === true
             ? { preserveRawUsage: true }
             : {}),
@@ -690,6 +751,9 @@ export class OpenAIChatCompletionsModel implements Model {
 
     const messages = itemsToMessages(request.input, {
       strictFeatureValidation: this.#strictFeatureValidation,
+      ...(this.#reasoningContentDestination !== undefined
+        ? { reasoningContentDestination: this.#reasoningContentDestination }
+        : {}),
     });
     if (request.systemInstructions) {
       messages.unshift({
