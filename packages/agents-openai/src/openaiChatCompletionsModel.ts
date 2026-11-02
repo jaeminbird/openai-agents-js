@@ -52,6 +52,10 @@ import {
 } from '@openai/agents-core/utils/internal';
 import { FAKE_ID } from './openaiItemIds';
 import {
+  createReasoningContentText,
+  getReasoningContent,
+} from './openaiChatCompletionsReasoning';
+import {
   createChatCompletionTruncationError,
   isTruncatedEmptyChatCompletion,
   isChatCompletionTruncationError,
@@ -119,12 +123,22 @@ export type OpenAIChatCompletionsModelOptions = {
    * behavior.
    */
   strictFeatureValidation?: boolean;
+  /**
+   * When true, read reasoning that the provider returns as `reasoning_content`
+   * (for example DeepSeek, Qwen, Kimi and GLM thinking modes) and send it back
+   * as `reasoning_content` on the assistant message in later requests. It is
+   * only replayed to a model with this option on and the same client
+   * `baseURL` as the one that produced it; after a handoff to another
+   * endpoint it is left out. Defaults to false.
+   */
+  replayReasoningContent?: boolean;
 };
 
 export class OpenAIChatCompletionsModel implements Model {
   #client: OpenAI;
   #model: string;
   #strictFeatureValidation: boolean;
+  #replayReasoningContent: boolean;
   #hasWarnedUnsupportedPrompt = false;
   #hasWarnedUnsupportedConversationState = false;
   #hasWarnedUnsupportedReasoningSettings = false;
@@ -137,6 +151,7 @@ export class OpenAIChatCompletionsModel implements Model {
     this.#client = client as OpenAI;
     this.#model = model;
     this.#strictFeatureValidation = options.strictFeatureValidation ?? false;
+    this.#replayReasoningContent = options.replayReasoningContent ?? false;
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {
@@ -238,7 +253,10 @@ export class OpenAIChatCompletionsModel implements Model {
                 typeof normalizedMessage.refusal === 'string' &&
                 normalizedMessage.refusal.length > 0,
               hasAudio: normalizedMessage.audio != null,
-              hasReasoning: hasReasoningContent(normalizedMessage),
+              hasReasoning:
+                hasReasoningContent(normalizedMessage) ||
+                (this.#replayReasoningContent &&
+                  getReasoningContent(normalizedMessage) !== undefined),
               hasFunctionCall: Boolean(
                 normalizedMessage.tool_calls?.some(
                   (toolCall) => toolCall.type === 'function',
@@ -269,8 +287,19 @@ export class OpenAIChatCompletionsModel implements Model {
     const output: protocol.OutputModelItem[] = [];
     if (response.choices && response.choices[0]) {
       const message = response.choices[0].message;
+      const reasoningContent = this.#replayReasoningContent
+        ? getReasoningContent(message)
+        : undefined;
 
-      if (hasReasoningContent(message)) {
+      if (reasoningContent !== undefined) {
+        output.push({
+          type: 'reasoning',
+          content: [],
+          rawContent: [
+            createReasoningContentText(reasoningContent, this.#client.baseURL),
+          ],
+        });
+      } else if (hasReasoningContent(message)) {
         output.push({
           type: 'reasoning',
           content: [],
@@ -440,6 +469,9 @@ export class OpenAIChatCompletionsModel implements Model {
           ),
           signal: request.signal,
           strictFeatureValidation: this.#strictFeatureValidation,
+          ...(this.#replayReasoningContent
+            ? { reasoningContentBaseURL: this.#client.baseURL }
+            : {}),
           ...(request.modelSettings.preserveRawUsage === true
             ? { preserveRawUsage: true }
             : {}),
@@ -690,6 +722,9 @@ export class OpenAIChatCompletionsModel implements Model {
 
     const messages = itemsToMessages(request.input, {
       strictFeatureValidation: this.#strictFeatureValidation,
+      ...(this.#replayReasoningContent
+        ? { reasoningContentBaseURL: this.#client.baseURL }
+        : {}),
     });
     if (request.systemInstructions) {
       messages.unshift({

@@ -15,17 +15,25 @@ import {
 } from '@openai/agents-core';
 import { getProviderDataWithoutReservedKeys } from './utils/providerData';
 import logger from './logger';
+import { getReasoningContentBaseURL } from './openaiChatCompletionsReasoning';
 
 const CHAT_COMPLETIONS_FUNCTION_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const OMITTED_TOOL_OUTPUT_PLACEHOLDER = '[tool output omitted]';
 
 type ItemsToMessagesOptions = {
   strictFeatureValidation?: boolean;
+  /**
+   * The receiving model's endpoint when it replays `reasoning_content`.
+   * Reasoning read from `reasoning_content` is sent only when it was produced
+   * by this same endpoint.
+   */
+  reasoningContentBaseURL?: string;
 };
 
 type ChatCompletionAssistantMessageWithReasoning =
   ChatCompletionAssistantMessageParam & {
     reasoning?: string;
+    reasoning_content?: string;
   };
 
 export function convertToolChoice(
@@ -317,7 +325,7 @@ export function itemsToMessages(
       !pending ||
       pending.content !== null ||
       (pending.tool_calls && pending.tool_calls.length > 0) ||
-      !('reasoning' in pending)
+      !('reasoning' in pending || 'reasoning_content' in pending)
     ) {
       return undefined;
     }
@@ -368,6 +376,16 @@ export function itemsToMessages(
                 reasoning:
                   pendingReasoningMsg?.reasoning ??
                   pendingAssistantToolCallMessage?.reasoning,
+              }
+            : {}),
+          ...(typeof (
+            pendingReasoningMsg?.reasoning_content ??
+            pendingAssistantToolCallMessage?.reasoning_content
+          ) === 'string'
+            ? {
+                reasoning_content:
+                  pendingReasoningMsg?.reasoning_content ??
+                  pendingAssistantToolCallMessage?.reasoning_content,
               }
             : {}),
           ...getProviderDataWithoutReservedKeys(providerData, [
@@ -428,6 +446,15 @@ export function itemsToMessages(
         });
       }
     } else if (item.type === 'reasoning') {
+      const reasoningContentBaseURL = getReasoningContentBaseURL(item);
+      if (
+        reasoningContentBaseURL !== undefined &&
+        reasoningContentBaseURL !== options.reasoningContentBaseURL
+      ) {
+        // `reasoning_content` is only sent back to the opted-in endpoint that
+        // produced it, never to another provider after a handoff.
+        continue;
+      }
       if (currentAssistantMsg?.content !== null) {
         // A reasoning item starts the next assistant turn. Do not let a
         // completed content-bearing assistant message absorb its reasoning or
@@ -437,7 +464,11 @@ export function itemsToMessages(
       const asst = ensureAssistantMessage();
       // Some third-party providers support reasoning on assistant messages even
       // though it is not part of the official Chat Completions API type.
-      asst.reasoning = item.rawContent?.[0]?.text;
+      if (reasoningContentBaseURL !== undefined) {
+        asst.reasoning_content = item.rawContent?.[0]?.text;
+      } else {
+        asst.reasoning = item.rawContent?.[0]?.text;
+      }
       continue;
     } else if (item.type === 'hosted_tool_call') {
       if (item.name === 'file_search_call') {
