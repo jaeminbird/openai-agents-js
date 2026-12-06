@@ -11,6 +11,7 @@ import aiSdkProviderDataExample from '../../../../../examples/docs/extensions/ai
 import aiSdkProviderMetadataExample from '../../../../../examples/docs/extensions/ai-sdk-providerMetadata.ts?raw';
 import aiSdkSetupExample from '../../../../../examples/docs/extensions/ai-sdk-setup.ts?raw';
 import aiSdkTransformOutputTextExample from '../../../../../examples/docs/extensions/ai-sdk-transform-output-text.ts?raw';
+import aiSdkWithoutStrictExample from '../../../../../examples/docs/extensions/ai-sdk-without-strict.ts?raw';
 import aiSdkUiMessageStreamExample from '../../../../../examples/docs/extensions/ai-sdk-ui-message-stream.ts?raw';
 import aiSdkUiMessageStreamResponseExample from '../../../../../examples/docs/extensions/ai-sdk-ui-message-stream-response.ts?raw';
 import aiSdkTextStreamResponseExample from '../../../../../examples/docs/extensions/ai-sdk-text-stream-response.ts?raw';
@@ -120,6 +121,22 @@ Some providers return structured output as plain text with extra wrapping, such 
 />
 
 `transformOutputText` runs on finalized assistant text for non-streamed responses and on the final `response_done` event for streamed responses. It does not modify incremental `output_text_delta` events.
+
+## Function tool `strict` mode
+
+The adapter forwards the `strict` setting of each function tool to the AI SDK model. Function tools are strict by default, so non-OpenAI providers also receive `strict: true`. Some providers read that flag as a request for provider-side constrained decoding and fail: `@ai-sdk/deepseek` throws before sending a request unless the base URL ends in `/beta`, and Anthropic rejects tool schemas that Anthropic's strict mode cannot compile.
+
+To remove `strict` for one model, wrap that model with AI SDK middleware before passing the model to `aisdk()`. Agents that use other models still send `strict`.
+
+<Code
+  lang="typescript"
+  code={aiSdkWithoutStrictExample}
+  title="Remove strict for one model"
+/>
+
+Without `strict`, the provider no longer constrains tool arguments to the tool schema. For tools with Zod or Standard Schema parameters, the Agents SDK still validates the arguments before `execute` runs and returns a tool error to the model when the arguments do not match. For tools with plain JSON schema parameters, the Agents SDK only parses the arguments as JSON, so the provider was the only schema check.
+
+Keep `strict` for an individual tool when the provider accepts `strict` for that tool's schema and the tool needs schema-valid arguments, for example a tool with side effects or a tool with plain JSON schema parameters. Add the tool name to `keepStrict` in the middleware. Leave `keepStrict` empty for a provider that rejects `strict` on every tool, such as the standard DeepSeek endpoint. DeepSeek's `/beta` endpoint accepts `strict` only when every function tool in the request sets it, and handoffs never set it, so keeping it for some tools there fails too.
 
 ## Retries
 
